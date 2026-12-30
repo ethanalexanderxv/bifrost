@@ -1,0 +1,145 @@
+name: GPT Live real API smoke (manual)
+
+# 中文：仅指定分支的手动触发或指定提交消息可调用付费 API。
+on:
+  push:
+    branches: ["test/gpt-live-real-smoke"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gpt-live-real-smoke
+  cancel-in-progress: false
+
+jobs:
+  real-smoke:
+    if: github.ref == 'refs/heads/test/gpt-live-real-smoke'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GOMAXPROCS: "3"
+      GOTOOLCHAIN: local
+      LIVE_SMOKE_FIXTURES: ${{ runner.temp }}/live-smoke-fixtures
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417
+        with:
+          go-version: "1.27.5"
+          cache: false
+
+      # Client-side fixtures only. No key is in scope.
+      # 中文：测试客户端生成素材，不在 Bifrost 转发路径转码。
+      - name: Prepare synthetic microphone and camera fixtures (no API)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v espeak-ng >/dev/null || ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends espeak-ng ffmpeg
+          fi
+          mkdir -p "$LIVE_SMOKE_FIXTURES"
+          cd "$LIVE_SMOKE_FIXTURES"
+          espeak-ng -v en-us -s 155 -w voice.wav "Please say the word pineapple and nothing else."
+          espeak-ng -v en-us -s 155 -w color.wav "What color is the camera image? Answer with only the color."
+          ffmpeg -nostdin -loglevel error -i voice.wav -ar 24000 -ac 1 -f s16le voice.pcm
+          for prompt in voice color; do
+            ffmpeg -nostdin -loglevel error -i "$prompt.wav" -ar 48000 -ac 1 -c:a libopus -application voip -frame_duration 20 -f opus "$prompt.ogg"
+          done
+          for color in red blue; do
+            ffmpeg -nostdin -loglevel error -f lavfi -i "color=c=$color:s=640x360:r=5" -frames:v 1 -c:v libx264 -profile:v baseline -level 3.1 -pix_fmt yuv420p -tune zerolatency -x264-params 'repeat-headers=1:keyint=1' -f h264 "$color.h264"
+          done
+          rm -f voice.wav color.wav
+
+      - name: Compile test client and validate media fixtures (no API)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd tests/live
+          LIVE_UPSTREAM=real BIFROST_BASE_URL=http://127.0.0.1:1 GOWORK=off go test -v -count=1 -timeout 1m -run '^TestLiveSmokeFixtures$' | tee "$RUNNER_TEMP/live-smoke-fixture-check.log"
+          grep -q '^--- PASS: TestLiveSmokeFixtures ' "$RUNNER_TEMP/live-smoke-fixture-check.log"
+
+      - name: Build the exact gateway commit (no API)
+        if: github.run_attempt == '1' && (github.event_name == 'workflow_dispatch' || github.event.head_commit.message == 'Run GPT Live real smoke test (paid)')
+        shell: bash
+        run: |
+          set -euo pipefail
+          source .github/workflows/scripts/setup-go-workspace.sh
+          mkdir -p transports/bifrost-http/ui tmp
+          touch transports/bifrost-http/ui/.tmp
+          (cd transports && go build -buildvcs=false -p 3 -o ../tmp/bifrost-http ./bifrost-http)
+
+      - name: Run bounded real OpenAI sessions (paid, no retry)
+        if: github.run_attempt == '1' && (github.event_name == 'workflow_dispatch' || github.event.head_commit.message == 'Run GPT Live real smoke test (paid)')
+        shell: bash
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_LIVE_TEST_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$OPENAI_API_KEY" ]]; then
+            echo "::error::OPENAI_LIVE_TEST_KEY is missing or unavailable to this workflow."
+            exit 1
+          fi
+          umask 077
+          app_dir="$(mktemp -d)"
+          # Keep only an environment reference; never expand the key into configuration.
+          # 中文：仅写环境变量引用，Key 不落盘、不进入命令行。
+          cat > "$app_dir/config.json" <<'JSON'
+          {
+            "setup_token": "live-smoke-local-only",
+            "providers": {
+              "openai": {
+                "keys": [
+                  {"name": "live-smoke", "value": "env.OPENAI_API_KEY", "weight": 1, "models": ["*"]}
+                ],
+                "network_config": {
+                  "base_url": "https://api.openai.com",
+                  "default_request_timeout_in_seconds": 40
+                }
+              }
+            },
+            "config_store": {
+              "enabled": true,
+              "type": "sqlite",
+              "config": {"path": "live-smoke-config.db"}
+            },
+            "logs_store": {
+              "enabled": true,
+              "type": "sqlite",
+              "config": {"path": "live-smoke-logs.db"}
+            },
+            "client": {
+              "enable_logging": true,
+              "enforce_auth_on_inference": false,
+              "allow_direct_keys": false
+            }
+          }
+          JSON
+          gateway_bin="$PWD/tmp/bifrost-http"
+          (cd "$app_dir"; exec "$gateway_bin" -host 127.0.0.1 -port 8080 -log-style json -log-level error -app-dir "$app_dir") > "$app_dir/gateway.log" 2>&1 &
+          gateway=$!
+          cleanup() {
+            code=$?
+            kill "$gateway" 2>/dev/null || true
+            wait "$gateway" 2>/dev/null || true
+            rm -rf "$app_dir"
+            exit "$code"
+          }
+          trap cleanup EXIT
+          for i in $(seq 1 60); do
+            curl -fsS http://127.0.0.1:8080/health >/dev/null 2>&1 && break
+            kill -0 "$gateway" 2>/dev/null || { echo "::error::Gateway exited during startup"; exit 1; }
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8080/health >/dev/null
+          # Only the already-running gateway retains the test key.
+          unset OPENAI_API_KEY
+          export BIFROST_BASE_URL=http://127.0.0.1:8080
+          export LIVE_UPSTREAM=real
+          cd tests/live
+          GOWORK=off go test -v -count=1 -timeout 4m -run '^TestLiveRealSmoke(Versions|Video)$' | tee "$app_dir/smoke-result.log"
+          grep -q '^--- PASS: TestLiveRealSmokeVersions ' "$app_dir/smoke-result.log"
+          grep -q '^--- PASS: TestLiveRealSmokeVideo ' "$app_dir/smoke-result.log"

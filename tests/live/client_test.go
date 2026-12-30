@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -40,6 +41,9 @@ type liveClient struct {
 	stopSilence       chan struct{}
 	speech            chan [][]byte // WebRTC: Opus packets to play on the microphone track
 	pcmSpeech         chan []byte   // WebSocket: PCM to send on the microphone
+	// receivedAudio counts WebRTC audio RTP packets delivered to the downstream client.
+	// 中文：记录真正接收到的音频 RTP，而不是只以文本事件判断音频通路。
+	receivedAudio atomic.Uint64
 }
 
 // clientOptions is what a test sets on a session it opens.
@@ -534,14 +538,18 @@ func offerWebRTCSession(t *testing.T, opts clientOptions) (*liveClient, int, []b
 		_, err = pc.AddTransceiverFromTrack(opts.camera, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly})
 		require.NoError(t, err)
 	}
+	c := &liveClient{t: t, pc: pc, onFunctionCall: opts.onFunctionCall, onClientTask: opts.onClientTask, stopSilence: make(chan struct{}), speech: make(chan [][]byte, 4)}
 	pc.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
 		for {
-			if _, _, err := track.ReadRTP(); err != nil {
+			packet, _, err := track.ReadRTP()
+			if err != nil {
 				return
+			}
+			if track.Kind() == webrtc.RTPCodecTypeAudio && len(packet.Payload) > 0 {
+				c.receivedAudio.Add(1)
 			}
 		}
 	})
-	c := &liveClient{t: t, pc: pc, onFunctionCall: opts.onFunctionCall, onClientTask: opts.onClientTask, stopSilence: make(chan struct{}), speech: make(chan [][]byte, 4)}
 	dc, err := pc.CreateDataChannel("oai-events", nil)
 	require.NoError(t, err)
 	opened := c.bindWebRTCChannel(dc)
