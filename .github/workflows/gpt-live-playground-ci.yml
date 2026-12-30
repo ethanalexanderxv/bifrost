@@ -24,7 +24,14 @@ jobs:
           cache-dependency-path: ui/package-lock.json
       - name: Install UI dependencies
         run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Format playground code and emit source-only patch
-        run: |
-          npx oxfmt app/workspace/live lib/live hooks/useLiveSession.ts components/navigation/navItems.tsx components/topbar.utils.ts lib/i18n/resources.ts lib/i18n/routeNamespaces.ts viteDevProxy.ts
-          git diff --no-color -- app/workspace/live lib/live hooks/useLiveSession.ts components/navigation/navItems.tsx components/topbar.utils.ts lib/i18n/resources.ts lib/i18n/routeNamespaces.ts viteDevProxy.ts
+      - name: Run simulated Live sessions
+        run: npx vitest run lib/live/session.test.ts
+      - name: Check translations
+        if: always()
+        run: npm run i18n:check
+      - name: Compile UI and check TypeScript
+        if: always()
+        run: npm run build
+      - name: Check formatting
+        if: always()
+        run: npx oxfmt --check app/workspace/live lib/live hooks/useLiveSession.ts
