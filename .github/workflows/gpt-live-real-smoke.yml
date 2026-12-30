@@ -136,6 +136,10 @@ jobs:
             sleep 1
           done
           curl -fsS http://127.0.0.1:8080/health >/dev/null
+          # Verify the admin log reader before opening any billable session.
+          # 中文：付费前验证日志读取凭据，避免语音/视频已成功但最后无法读取计费日志。
+          export BIFROST_SETUP_TOKEN="live-smoke-local-only"
+          curl -fsS -o /dev/null -H "X-Bifrost-Setup-Token: $BIFROST_SETUP_TOKEN" 'http://127.0.0.1:8080/api/logs?objects=live.session&limit=1'
           # Only the already-running gateway retains the test key.
           unset OPENAI_API_KEY
           export BIFROST_BASE_URL=http://127.0.0.1:8080
