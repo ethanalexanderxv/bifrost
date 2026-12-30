@@ -21,7 +21,6 @@ jobs:
     env:
       GOMAXPROCS: "3"
       GOTOOLCHAIN: local
-      LIVE_SMOKE_FIXTURES: ${{ runner.temp }}/live-smoke-fixtures
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -41,6 +40,8 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y --no-install-recommends espeak-ng ffmpeg
           fi
+          export LIVE_SMOKE_FIXTURES="$RUNNER_TEMP/live-smoke-fixtures"
+          echo "LIVE_SMOKE_FIXTURES=$LIVE_SMOKE_FIXTURES" >> "$GITHUB_ENV"
           mkdir -p "$LIVE_SMOKE_FIXTURES"
           cd "$LIVE_SMOKE_FIXTURES"
           espeak-ng -v en-us -s 155 -w voice.wav "Please say the word pineapple and nothing else."
