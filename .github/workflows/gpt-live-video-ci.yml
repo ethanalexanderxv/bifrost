@@ -1,0 +1,57 @@
+name: GPT Live relay validation (fork)
+
+# Test only this disposable branch; no real model key or provider quota is used.
+# 中文：只测试本独立分支，不调用真实 OpenAI 接口、不读取真实 API Key。
+on:
+  push:
+    branches: ["test/gpt-live-playground-ci"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  live-relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GOMAXPROCS: "3"
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417
+        with:
+          go-version: "1.27.5"
+          cache: false
+      - name: Compile and test providers and WebRTC handlers
+        shell: bash
+        run: |
+          source .github/workflows/scripts/setup-go-workspace.sh
+          go test -p 3 -v -count=1 -timeout 10m -run 'TestCreateLiveWebRTCSession|TestLive(WebRTC|Video|WebSocket|Relay|Sideband|Meter|Content|SessionLogsAsOneRow|Dial|StartRouting|Attach)|TestReadLiveSessionStart|TestWebRTCRelay|TestServeLiveContent|TestPoolDialIncludesHandshakeDetails|TestCalculateCost(_Live|ForUsage_Live)' ./core/providers/openai ./core/providers/azure ./transports/bifrost-http/handlers ./transports/bifrost-http/websocket ./framework/modelcatalog/datasheet ./plugins/logging
+      - name: Test real gateway with the fake upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p transports/bifrost-http/ui tmp
+          touch transports/bifrost-http/ui/.tmp
+          (cd transports && go build -buildvcs=false -p 3 -o ../tmp/bifrost-http ./bifrost-http)
+          ./tmp/bifrost-http -host 127.0.0.1 -port 8080 -log-style json -log-level info -app-dir "$PWD/tests/live" > tmp/live-gateway.log 2>&1 &
+          gateway=$!
+          cleanup() {
+            code=$?
+            kill "$gateway" 2>/dev/null || true
+            if [ "$code" -ne 0 ]; then tail -n 50 tmp/live-gateway.log; fi
+            exit "$code"
+          }
+          trap cleanup EXIT
+          for i in $(seq 1 60); do
+            curl -fsS http://127.0.0.1:8080/health >/dev/null && break
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8080/health >/dev/null
+          export BIFROST_BASE_URL=http://127.0.0.1:8080
+          export LIVE_UPSTREAM=fake
+          cd tests/live
+          GOWORK=off go test -v -count=1 -timeout 5m -run '^TestAdmission_Live(WebRTC(VideoRTP|Errors|VideoVersionGuard)|WebSocketHandshakeError|VersionMatrix)$'

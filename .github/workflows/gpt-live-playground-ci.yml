@@ -34,4 +34,9 @@ jobs:
         run: npm run build
       - name: Check formatting
         if: always()
-        run: npx oxfmt --check app/workspace/live lib/live hooks/useLiveSession.ts
+        run: |
+          if ! npx oxfmt --check app/workspace/live lib/live hooks/useLiveSession.ts; then
+            npx oxfmt app/workspace/live lib/live hooks/useLiveSession.ts
+            git diff --no-color -- app/workspace/live lib/live hooks/useLiveSession.ts
+            exit 1
+          fi
