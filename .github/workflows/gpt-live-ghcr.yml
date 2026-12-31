@@ -32,9 +32,6 @@ jobs:
           - platform: linux/arm64
             runner: ubuntu-24.04-arm
             arch: arm64
-          - platform: linux/arm/v7
-            runner: ubuntu-24.04-arm
-            arch: armv7
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 100
     env:
@@ -44,17 +41,12 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - name: Enable ARM32 emulation
-        if: matrix.arch == 'armv7'
-        uses: docker/setup-qemu-action@29109295f81e9208d7d86ff1c6c12d2833863392 # v3.6.0
-        with:
-          platforms: arm
       - name: Verify the pinned Go and Alpine bases support the target
         shell: bash
         run: |
           set -euo pipefail
           # The official UI build outputs static assets; they are independent of the target CPU.
-          # UI 是静态资源，不需要在 ARM32 上运行 Node.js；Go 和运行时仍按目标架构构建。
+          # UI 是静态资源，Go 和运行时仍按目标架构构建。
           awk '/^[[:space:]]*FROM (golang|alpine):/ {print $2}' transports/Dockerfile.local |
           while read -r base; do
             docker buildx imagetools inspect --raw "$base" |
@@ -93,12 +85,20 @@ jobs:
             exit "$result"
           }
           trap cleanup EXIT
-          docker run -d --platform "$PLATFORM" --name "$name" -p 127.0.0.1:18080:8080 "$tag"
+          # Exercise Docker bridge networking with the fixed client-facing UDP listener.
+          # 中文：用 bridge 端口映射启动固定 UDP 模式，检查容器健康及实际公告端口。
+          docker run -d --platform "$PLATFORM" --name "$name" \
+            -p 127.0.0.1:18080:8080/tcp -p 127.0.0.1:10027:10027/udp \
+            -e BIFROST_WEBRTC_FIXED_PORT_ENABLED=true \
+            -e BIFROST_WEBRTC_UDP_PORT=10027 \
+            -e BIFROST_WEBRTC_PUBLIC_ADDRESS=127.0.0.1 \
+            "$tag"
           for i in $(seq 1 90); do
             if curl -fsS http://127.0.0.1:18080/health >/dev/null; then break; fi
             sleep 2
           done
           curl -fsS http://127.0.0.1:18080/health
+          docker logs "$name" 2>&1 | grep -F "WebRTC fixed-port mode enabled: listening on UDP 10027, advertising 127.0.0.1:10027"
       - name: Publish verified architecture image
         shell: bash
         env:
@@ -110,7 +110,7 @@ jobs:
           docker logout ghcr.io
 
   publish:
-    name: Publish three-platform image index
+    name: Publish two-platform image index
     needs: build
     if: github.repository == 'ethanalexanderxv/bifrost' && github.ref == 'refs/heads/deploy/gpt-live-ghcr'
     runs-on: ubuntu-24.04
@@ -123,15 +123,16 @@ jobs:
         run: |
           set -euo pipefail
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          # Only move latest when all three images have passed the smoke test.
-          # 三种架构均完成构建和启动检查后，才更新 latest。
+          # Move latest only after both supported platforms pass the smoke test.
+          # 两种受支持架构均完成构建和启动检查后，才更新 latest；不构建上游依赖不支持的 ARM32。
           docker buildx imagetools create \
             -t "$IMAGE:sha-${GITHUB_SHA:0:12}" -t "$IMAGE:latest" \
             "$IMAGE:sha-$GITHUB_SHA-amd64" \
-            "$IMAGE:sha-$GITHUB_SHA-arm64" \
-            "$IMAGE:sha-$GITHUB_SHA-armv7"
+            "$IMAGE:sha-$GITHUB_SHA-arm64"
+          docker logout ghcr.io
+          # Verify anonymously so a private GHCR package cannot be reported as publicly pullable.
+          # 中文：退出登录后检查公开镜像索引，确保用户不需要 GHCR 凭据。
           docker buildx imagetools inspect "$IMAGE:latest"
           docker buildx imagetools inspect --raw "$IMAGE:latest" |
-            jq -e '([.manifests[] | select(.platform.os == "linux") | .platform.architecture + (if .platform.variant == "v7" then "/v7" else "" end)] | sort) == ["amd64","arm/v7","arm64"]'
-          docker logout ghcr.io
-          echo "Published $IMAGE:latest" >> "$GITHUB_STEP_SUMMARY"
+            jq -e '([.manifests[] | select(.platform.os == "linux") | .platform.architecture] | sort) == ["amd64","arm64"]'
+          echo "Published public image $IMAGE:latest" >> "$GITHUB_STEP_SUMMARY"

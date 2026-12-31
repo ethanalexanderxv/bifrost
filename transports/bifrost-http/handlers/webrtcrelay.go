@@ -49,6 +49,7 @@ type webrtcMessageHandler interface {
 
 // webrtcRelaySetup is what establishWebRTCRelay needs from the API it relays.
 type webrtcRelaySetup struct {
+	network          *WebRTCNetwork
 	requestType      schemas.RequestType // the relayed API, for errors
 	handler          webrtcMessageHandler
 	dataChannelLabel string // empty for an API without a data channel
@@ -107,10 +108,15 @@ type queuedDataChannelMessage struct {
 // establishWebRTCRelay sets up the bidirectional relay between the browser and the provider and
 // returns the SDP answer for the browser.
 func establishWebRTCRelay(setup webrtcRelaySetup) (string, *schemas.BifrostError) {
-	downstreamPC, err := newWebRTCPeerConnection()
+	downstreamPC, err := setup.network.downstreamAPI(setup.handshakeCtx).NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
 		return "", setup.fail(fasthttp.StatusInternalServerError, "server_error", "failed to create browser peer connection", err)
 	}
+	// Only browser-facing connections need the published UDP listener. Use ordinary
+	// ICE upstream so separate sessions connecting to the same provider endpoint have
+	// distinct local UDP addresses and cannot overwrite each other's mux routing.
+	// 中文：只有客户端入口需要固定公网端口。上游复用原有 ICE 连接，
+	// 让连接到同一上游 IP:端口的不同会话使用独立本地 UDP 地址，避免串扰。
 	upstreamPC, err := newWebRTCPeerConnection()
 	if err != nil {
 		_ = downstreamPC.Close()
@@ -736,11 +742,10 @@ const (
 	webrtcICEKeepaliveInterval   = 2 * time.Second
 )
 
-// webrtcRelayAPI is shared by every relay: NewAPI still registers pion's default codecs and
+// webrtcRelayAPI is shared by relays using ordinary ICE: NewAPI registers pion's default codecs and
 // interceptors, and each peer connection copies the media engine and builds its own interceptors.
 var webrtcRelayAPI = func() *webrtc.API {
-	var se webrtc.SettingEngine
-	se.SetICETimeouts(webrtcICEDisconnectedTimeout, webrtcICEFailedTimeout, webrtcICEKeepaliveInterval)
+	se := newWebRTCSettingEngine()
 	return webrtc.NewAPI(webrtc.WithSettingEngine(se))
 }()
 
