@@ -43,6 +43,15 @@ make test-live TESTCASE=TestAdmission_LiveWebRTCVideoRTP
 
 中文：第一条命令通过真实的网关 HTTP 路由、模拟上游和 H.264 RTP 数据包验证视频转发，无需真实 API Key 或摄像头。后两条命令验证中继、编码和上游 SDP，并测量视频协商开销。一路 H.264 输入优先选择 Constrained Baseline，但上下游实际协商的封包模式和 profile/level 必须一致；音频仍使用 Opus 直转。当前未验证真实摄像头理解和网络部署；新版统计记录上游报告的活跃、视频、待机时长。OpenAI 实际账单独立计算。
 
+### Playground client delegation
+
+The browser calls the ordinary Bifrost Responses API for client delegation; the media relay is unchanged. `TestClientDelegation_RoutesDifferentConfiguredProvider` exercises a separate configured provider, a shared virtual key, a delegation result on the existing event channel, and the correlated backend log. The playground controller tests simulate the browser transcript/event flow without paid keys.
+
+```bash
+make test-live TESTCASE=TestClientDelegation_RoutesDifferentConfiguredProvider
+(cd ui && npx vitest run lib/live/session.test.ts viteDevProxy.test.ts)
+```
+
 ### Real mode
 
 Start the gateway with a real OpenAI key in scope (the Python integration profile works), then:
@@ -152,3 +161,23 @@ make test-live TESTCASE=TestAdmission_LiveVersionMatrix
 make test-live TESTCASE=TestAdmission_LiveWebSocketHandshakeError
 (cd transports && go test ./bifrost-http/handlers -run 'TestLive(WebRTC|WebSocket|Video|Meter)' -count=1)
 ```
+
+
+### Instant Connect and stored session continuation
+
+Run the targeted fake-provider scenarios against the gateway built from this checkout:
+
+```sh
+make test-live TESTCASE=TestAdmission_LiveWebRTCInstantConnect
+make test-live TESTCASE=TestContent_ForkStoredConversation
+```
+
+The ticket scenario checks no upstream data channel before activation, 200 refresh with the
+original downstream SDP, owner isolation and 201 replacement after the original ticket was
+used. The stored-session scenario exercises the official WebRTC and WebSocket fork paths,
+inherited model and instructions, fresh session IDs, and cross-key denial. There are also
+provider HTTP envelope, database ownership and delayed-ICE unit tests. These fake scenarios
+do not prove real OpenAI storage policy, browser/NAT behavior or production billing.
+
+
+Text-history regression: `TestAdmission_LiveHistoryInput` exercises the official typed developer/user/assistant messages on both transports, including Unicode. `TestAdmission_LiveWebRTCInstantConnect` covers the same startup input through ticket creation and replacement; `TestContent_ForkStoredConversation` checks that a fresh fork inherits that input without resending it. These use the fake provider only.

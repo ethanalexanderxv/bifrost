@@ -1,6 +1,7 @@
 package live
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/pion/webrtc/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 // Admission: what the gateway refuses before a session costs anything, and how it rewrites
@@ -442,4 +444,99 @@ func TestAdmission_LiveWebRTCVideoVersionGuard(t *testing.T) {
 			})
 		}
 	}
+}
+
+// Use the complete official startup message format, including a developer/user/assistant
+// history, and verify the provider receives each message unchanged on both transports.
+// 中文：使用官方完整消息格式，验证网关不重建或丢弃任何启动历史字段。
+const liveHistoryInput = `[{"type":"message","role":"developer","content":[{"type":"input_text","text":"Keep replies brief."}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"我叫小明 🐱"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"你好，小明。"}]}]`
+
+func TestAdmission_LiveHistoryInput(t *testing.T) {
+	requireFake(t)
+	forEachTransport(t, func(t *testing.T, tr transport) {
+		vk := createVirtualKey(t, virtualKeySpec{})
+		c, upstream := openFakeSession(t, tr, vk, "openai/"+backendModel, map[string]any{
+			"model": "openai/" + voiceModel,
+			"input": json.RawMessage(liveHistoryInput),
+		})
+		assert.JSONEq(t, liveHistoryInput, string(upstream.startInput))
+		c.CloseSession()
+	})
+}
+
+func TestAdmission_LiveWebRTCInstantConnect(t *testing.T) {
+	requireFake(t)
+	vk := createVirtualKey(t, virtualKeySpec{})
+	session := sessionFor(t, "openai/"+voiceModel, backendModel, map[string]any{"input": json.RawMessage(liveHistoryInput)})
+	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	require.NoError(t, err)
+	client := &liveClient{pc: pc, t: t}
+	t.Cleanup(client.Close)
+	_, err = pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio)
+	require.NoError(t, err)
+	dc, err := pc.CreateDataChannel("oai-events", nil)
+	require.NoError(t, err)
+	opened := client.bindWebRTCChannel(dc)
+	offer, err := pc.CreateOffer(nil)
+	require.NoError(t, err)
+	gathered := webrtc.GatheringCompletePromise(pc)
+	require.NoError(t, pc.SetLocalDescription(offer))
+	<-gathered
+	body := map[string]any{"session": session, "transport": map[string]any{"type": "webrtc", "sdp": pc.LocalDescription().SDP}}
+	status, raw, err := apiCall(http.MethodPost, "/v1/live/connections", body, vkHeaders(vk))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusCreated, status, "%s", raw)
+	id := gjson.GetBytes(raw, "id").Str
+	require.NotEmpty(t, id)
+	answer := gjson.GetBytes(raw, "transport.sdp").Str
+	require.NotEmpty(t, answer)
+	require.False(t, gjson.GetBytes(raw, "session.id").Exists())
+	upstream := fake.WaitSession(t, session["instructions"].(string))
+	assert.JSONEq(t, liveHistoryInput, string(upstream.startInput))
+	assert.Zero(t, upstream.Connections())
+	other := createVirtualKey(t, virtualKeySpec{})
+	status, _, err = apiCall(http.MethodPost, "/v1/live/connections/"+id, body, vkHeaders(other))
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusNotFound, status)
+	status, raw, err = apiCall(http.MethodPost, "/v1/live/connections/"+id, body, vkHeaders(vk))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status, "%s", raw)
+	assert.Equal(t, id, gjson.GetBytes(raw, "id").Str)
+	assert.Equal(t, answer, gjson.GetBytes(raw, "transport.sdp").Str)
+	assert.Zero(t, upstream.Connections(), "neither create nor refresh activates OpenAI")
+	require.NoError(t, pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answer}))
+	await(t, opened, "downstream ticket data channel")
+	started := client.WaitFor("session.started")
+	assert.Equal(t, upstream.ID(), started.Get("session.id").Str)
+	client.CloseSession()
+
+	// The provider now returns 201 for the used ticket. A new browser peer must receive a
+	// new answer, and the first primary's credentials remain bound to the refresh.
+	replacement, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	require.NoError(t, err)
+	next := &liveClient{pc: replacement, t: t}
+	t.Cleanup(next.Close)
+	_, err = replacement.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio)
+	require.NoError(t, err)
+	nextDC, err := replacement.CreateDataChannel("oai-events", nil)
+	require.NoError(t, err)
+	nextOpened := next.bindWebRTCChannel(nextDC)
+	offer, err = replacement.CreateOffer(nil)
+	require.NoError(t, err)
+	gathered = webrtc.GatheringCompletePromise(replacement)
+	require.NoError(t, replacement.SetLocalDescription(offer))
+	<-gathered
+	body["transport"] = map[string]any{"type": "webrtc", "sdp": replacement.LocalDescription().SDP}
+	status, raw, err = apiCall(http.MethodPost, "/v1/live/connections/"+id, body, vkHeaders(vk))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusCreated, status, "%s", raw)
+	assert.NotEqual(t, id, gjson.GetBytes(raw, "id").Str)
+	newAnswer := gjson.GetBytes(raw, "transport.sdp").Str
+	assert.NotEqual(t, answer, newAnswer)
+	require.NoError(t, replacement.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: newAnswer}))
+	await(t, nextOpened, "replacement ticket data channel")
+	replacementStarted := next.WaitFor("session.started")
+	assert.NotEqual(t, upstream.ID(), replacementStarted.Get("session.id").Str)
+	assert.JSONEq(t, liveHistoryInput, replacementStarted.Get("session.input").Raw)
+	next.CloseSession()
 }

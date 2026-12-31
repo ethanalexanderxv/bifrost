@@ -20,16 +20,23 @@ func (s *RDBConfigStore) UpsertProviderObject(ctx context.Context, object *table
 	if object == nil || object.ID == "" {
 		return fmt.Errorf("provider object and id are required")
 	}
-	if object.Kind == "" || object.Provider == "" || object.ObjectID == "" || object.VirtualKeyID == "" {
+	if object.Kind == "" || object.Provider == "" || object.ObjectID == "" || (object.VirtualKeyID == "" && !(object.Kind == tables.ProviderObjectKindLiveSession && object.LiveRoute != "") && !(object.Kind == tables.ProviderObjectKindVoice && object.VoiceMetadata != "")) {
 		return fmt.Errorf("provider object kind, provider, object id and virtual key id are required")
 	}
 	if object.CreatedAt.IsZero() {
 		object.CreatedAt = time.Now().UTC()
 	}
-	return s.DB().WithContext(ctx).Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "id"}},
-		DoNothing: true,
-	}).Create(object).Error
+	conflict := clause.OnConflict{Columns: []clause.Column{{Name: "id"}}, DoNothing: true}
+	// The owner stays immutable; a finalized Live recording can add its inherited routing.
+	// 中文：只补充已结束 Live 会话的路由信息，不改变最初绑定的虚拟密钥。
+	if object.Kind == tables.ProviderObjectKindLiveSession && object.LiveRoute != "" {
+		conflict.DoNothing = false
+		conflict.DoUpdates = clause.AssignmentColumns([]string{"live_route"})
+		conflict.Where = clause.Where{Exprs: []clause.Expression{
+			clause.Eq{Column: clause.Column{Table: "provider_objects", Name: "virtual_key_id"}, Value: object.VirtualKeyID},
+		}}
+	}
+	return s.DB().WithContext(ctx).Clauses(conflict).Create(object).Error
 }
 
 // providerIDListInlineMax is the longest id list bound one parameter per id.
@@ -135,4 +142,14 @@ func (s *RDBConfigStore) DeleteProviderObject(ctx context.Context, id string) er
 		return fmt.Errorf("provider object id is required")
 	}
 	return s.DB().WithContext(ctx).Where("id = ?", id).Delete(&tables.TableProviderObject{}).Error
+}
+
+// ListProviderObjectsByOwner lists directory entries only for the authenticated owner
+// and provider. An empty owner refers to unauthenticated requests on an open gateway.
+// 中文：目录只读取当前归属及供应商的数据；空归属表示未开启鉴权的网关上的匿名请求。
+func (s *RDBConfigStore) ListProviderObjectsByOwner(ctx context.Context, kind, provider, owner string) ([]*tables.TableProviderObject, error) {
+	var objects []*tables.TableProviderObject
+	err := s.DB().WithContext(ctx).Where("kind = ? AND provider = ? AND virtual_key_id = ?", kind, provider, owner).
+		Order("created_at DESC, id ASC").Find(&objects).Error
+	return objects, err
 }

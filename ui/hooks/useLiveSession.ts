@@ -26,7 +26,15 @@ export function useLiveSession() {
 		};
 		const pageHide = () => {
 			dispose();
-			setState((previous) => ({ ...previous, status: "closed", camera: null, remoteAudio: null, canShare: false, cameraBusy: false }));
+			setState((previous) => ({
+				...previous,
+				status: "closed",
+				camera: null,
+				remoteAudio: null,
+				canShare: false,
+				cameraBusy: false,
+				backendBusy: false,
+			}));
 		};
 		window.addEventListener("pagehide", pageHide);
 		return () => {
@@ -73,6 +81,8 @@ export function useLiveSession() {
 		historyLimited: historyLimited || (events.length > 0 && events[0].id > 1) || transcript.length >= 1000,
 		start,
 		end: () => controller.current?.end(),
+		requestBackend: () => controller.current?.requestBackend(),
+		appendInstructions: (content: string) => controller.current?.appendInstructions(content) ?? false,
 		setMuted: (muted: boolean) => controller.current?.setMuted(muted),
 		setCamera: (sharing: boolean, deviceId?: string) => controller.current?.setCamera(sharing, deviceId),
 	};
