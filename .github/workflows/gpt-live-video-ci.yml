@@ -1,0 +1,102 @@
+name: GPT Live relay validation (fork)
+
+# Test only this disposable branch; no real model key or provider quota is used.
+# 中文：只测试本独立分支，不调用真实 OpenAI 接口、不读取真实 API Key。
+on:
+  push:
+    branches: ["test/gpt-live-video-ci"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  live-relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GOMAXPROCS: "3"
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417
+        with:
+          go-version: "1.27.5"
+          cache: false
+      - name: Check Go formatting
+        shell: bash
+        run: |
+          gofmt -d framework/configstore/{providerobject,store,migrations}.go framework/configstore/tables/providerobject.go transports/bifrost-http/lib/config.go transports/bifrost-http/integrations/{router,passthrough,openaivoices,openaivoices_test,livevoicecatalog}.go transports/bifrost-http/handlers/integrations.go tests/live/delegation_test.go transports/bifrost-http/handlers/liveui{,_test}.go transports/bifrost-http/handlers/ui.go transports/bifrost-http/handlers/webrtcnetwork{,_test}.go transports/bifrost-http/handlers/webrtcrelay.go transports/bifrost-http/handlers/webrtclive{,_test}.go transports/bifrost-http/handlers/webrtcrealtime{,_test}.go transports/bifrost-http/handlers/handlerconstructors_test.go transports/bifrost-http/server/server.go
+          files=(framework/configstore/{providerobject,store}.go transports/bifrost-http/integrations/openaivoices{,_test}.go transports/bifrost-http/lib/sharedtables.go tests/live/{admission,fakeopenai}_test.go)
+          if [ -n "$(gofmt -l "${files[@]}")" ]; then
+            gofmt -d "${files[@]}"
+            exit 1
+          fi
+      - name: Compile and test providers and WebRTC handlers
+        shell: bash
+        run: |
+          source .github/workflows/scripts/setup-go-workspace.sh
+          go test -p 3 -v -count=1 -timeout 10m -run 'TestUIHandler_LiveMediaPermissions|TestLivePlaygroundPermissionsOnlyHTMLSuccess|TestCreateLiveWebRTCSession|TestHandlerCallerKeyedCachesFollowTheirOwners|TestLive(SessionHistory|UsageDeepCopy|Admit|RejectedVideoSectionDoesNotBlockAudio|BundleOnlyVideoSectionIsNotRejected|Ticket|WebRTC|Video|WebSocket|Relay|Sideband|Meter|Content|SessionLogsAsOneRow|Dial|StartRouting|Attach)|TestReadLiveSessionStart|TestWebRTC(Relay|Network|Realtime)|TestServeLiveContent|TestPoolDialIncludesHandshakeDetails|TestCalculateCost(_Live|ForUsage_Live)' ./core/schemas ./core/providers/openai ./core/providers/azure ./transports/bifrost-http/handlers ./transports/bifrost-http/websocket ./framework/modelcatalog/datasheet ./plugins/logging
+          go test -p 3 -v -count=1 -timeout 5m -run 'TestLiveSessionRoutePreservesOwner|TestProviderObject|TestUpsertProviderObject' ./framework/configstore
+          go test -p 3 -v -count=1 -timeout 5m -run 'TestOpenAIVoice(Routes|DirectorySync|Catalog)' ./transports/bifrost-http/integrations
+      - name: Test real gateway with fixed UDP and fake upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p transports/bifrost-http/ui tmp
+          touch transports/bifrost-http/ui/.tmp
+          (cd transports && go build -buildvcs=false -p 3 -o ../tmp/bifrost-http ./bifrost-http)
+          export BIFROST_WEBRTC_FIXED_PORT_ENABLED=true
+          export BIFROST_WEBRTC_UDP_PORT=10001
+          export BIFROST_WEBRTC_PUBLIC_ADDRESS="$(hostname -I | awk '{print $1}')"
+          unset BIFROST_WEBRTC_PUBLIC_PORT
+          ./tmp/bifrost-http -host 127.0.0.1 -port 8080 -log-style json -log-level info -app-dir "$PWD/tests/live" > tmp/live-gateway.log 2>&1 &
+          gateway=$!
+          cleanup() {
+            code=$?
+            kill "$gateway" 2>/dev/null || true
+            if [ "$code" -ne 0 ]; then tail -n 50 tmp/live-gateway.log; fi
+            exit "$code"
+          }
+          trap cleanup EXIT
+          for i in $(seq 1 60); do
+            curl -fsS http://127.0.0.1:8080/health >/dev/null && break
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8080/health >/dev/null
+          grep -F "WebRTC fixed-port mode enabled: listening on UDP 10001, advertising" tmp/live-gateway.log | grep -F ":10001 (DNS resolved per session)"
+          export BIFROST_BASE_URL=http://127.0.0.1:8080
+          export LIVE_UPSTREAM=fake
+          cd tests/live
+          GOWORK=off go test -v -count=1 -timeout 5m -run '^(TestAdmission_Live(WebRTC(VideoRTP|Errors|VideoVersionGuard|InstantConnect)|TicketRevocationDuringPreparation|WebSocketHandshakeError|VersionMatrix|HistoryInput)|TestContent_ForkStoredConversation|TestVoiceDirectoryManagement|TestClientDelegation_(NeedsNoBackendModel|AppBackendCallIsItsOwnRequest|RoutesDifferentConfiguredProvider))$'
+
+  playground:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version-file: ".nvmrc"
+      - run: npm ci
+      - name: Test Live playground controller and document navigation
+        run: npx vitest run app/workspace/live/page.test.tsx app/workspace/live/views/liveVoiceLibrary.test.tsx lib/live/session.test.ts lib/live/voices.test.ts lib/live/documentNavigation.test.ts viteDevProxy.test.ts
+      - name: Build and typecheck the UI
+        run: npm run build-enterprise
+      - name: Check Live translations
+        run: npm run i18n:check -- app/workspace/live
+      - name: Check formatting of changed UI files
+        run: |
+          files=(app/workspace/live/page{,.test}.tsx app/workspace/live/views/live{History,VoiceSettings,VoiceLibrary}.tsx app/workspace/live/views/liveVoiceLibrary.test.tsx hooks/useLive{Session,Voices}.ts lib/live/{protocol,clientDelegation,session,session.test,history,voices,voices.test}.ts viteDevProxy{,.test}.ts locales/*/live.json)
+          if ! npx oxfmt --check "${files[@]}"; then
+            npx oxfmt "${files[@]}"
+            git diff -- "${files[@]}"
+            exit 1
+          fi
